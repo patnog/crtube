@@ -410,6 +410,7 @@ static struct {
    int              chapterTimeWidth;    // widest time label (the right-aligned time column)
    int              chapterPanelWidth;
    int              vidItag, vidW, vidH, vidFps, audItag;   // picked formats (worker sets, UI reads)
+   int              downloadedAudioRate, downloadedAudioChannels;
    char             videoUrls[MAX_PLAYBACK_QUALITIES][MAX_STREAM_URL];
    char             fallbackAudioUrl[MAX_STREAM_URL];
    int              videoItags[MAX_PLAYBACK_QUALITIES], videoWidths[MAX_PLAYBACK_QUALITIES];
@@ -494,6 +495,11 @@ static struct {
    int              vodRefreshAttempts;
    int              vodRefreshResumePending;
    float            vodRefreshPosition;
+   int              vodRefreshSeekAwaiting;
+   int              vodRefreshSeekAttempt;
+   float            vodRefreshSeekTarget;
+   uint64_t         vodRefreshSeekStartedUs;
+   uint64_t         vodRefreshSeekLastDiagUs;
    uint64_t         vodRefreshStableSinceUs;
    const uint8_t   *lastFrame;        // fps measure: a changed pointer means a newly presented frame
    int              framesThisSecond, measuredFps;
@@ -1430,6 +1436,11 @@ static long long liveUrlExpiry(const char *url)
 static void worker(uint64_t arg)
 {
    (void)arg;
+   int vodRecoveryWorker = state.vodRefreshActive;
+   uint64_t vodWorkerStartUs = vodRecoveryWorker ? sys_time_get_system_time() : 0;
+   if (vodRecoveryWorker)
+      logInfo("[yt-vod-refresh] resolve-start attempt=%d target=%.3fs pendingResume=%d\n",
+              state.vodRefreshAttempts, state.vodRefreshPosition, state.vodRefreshResumePending);
 #if BUILD_DIAG_LIVE_RECOVERY
    int liveRecoveryWorker = state.liveRefreshActive;
    uint64_t recoveryWorkerStartUs = sys_time_get_system_time();
@@ -1503,7 +1514,28 @@ static void worker(uint64_t arg)
          if (resumeAt > 3 && (duration <= 0 || resumeAt < duration - 10))
             seekVideoPlayer(state.pendingPlayer, (float)resumeAt);
       }
+      DownloadPlaybackInfo downloadedInfo;
       state.vidItag = state.audItag = state.vidW = state.vidH = state.vidFps = 0;
+      state.audioCount = 0;
+      state.audioPick = -1;
+      state.downloadedAudioRate = state.downloadedAudioChannels = 0;
+      if (loadDownloadedPlaybackInfo(requestedLocalPath, &downloadedInfo) == 0) {
+         state.vidItag = downloadedInfo.videoItag;
+         state.vidW = downloadedInfo.width;
+         state.vidH = downloadedInfo.height;
+         state.vidFps = downloadedInfo.fps;
+         state.audItag = downloadedInfo.audioItag;
+         state.downloadedAudioRate = downloadedInfo.audioRate;
+         state.downloadedAudioChannels = downloadedInfo.audioChannels;
+         if (state.audItag && (downloadedInfo.audioName[0] || downloadedInfo.audioLanguage[0])) {
+            state.audioCount = 1;
+            state.audioPick = 0;
+            strCopy(state.audioIds[0], sizeof state.audioIds[0], downloadedInfo.audioLanguage);
+            strCopy(state.audioNames[0], sizeof state.audioNames[0],
+                    downloadedInfo.audioName[0] ? downloadedInfo.audioName : downloadedInfo.audioLanguage);
+            state.audioItags[0] = state.audItag;
+         }
+      }
       goto done;
    }
    info = calloc(1, sizeof *info);   // large format/URL table; keep it off the stack
@@ -1739,7 +1771,17 @@ static void worker(uint64_t arg)
 #if BUILD_DIAG_LIVE_RECOVERY
    uint64_t liveOpenStartUs = liveRecoveryWorker ? sys_time_get_system_time() : 0;
 #endif
+   if (vodRecoveryWorker)
+      logInfo("[yt-vod-refresh] player-open-start attempt=%d requestedQuality=%d requestedAudio=%d\n",
+              state.vodRefreshAttempts, state.resolutionIndex, state.audioPick);
    state.pendingPlayer = openInitialWithFallback(info, &video, &audio, 1);
+   if (vodRecoveryWorker)
+      logInfo("[yt-vod-refresh] player-open-result attempt=%d success=%d elapsedMs=%llu videoItag=%d audioItag=%d size=%dx%d fps=%d separateAudio=%d\n",
+              state.vodRefreshAttempts, state.pendingPlayer != NULL,
+              (unsigned long long)((sys_time_get_system_time() - vodWorkerStartUs) / 1000ull),
+              video ? video->itag : 0, audio ? audio->itag : 0,
+              video ? video->width : 0, video ? video->height : 0, video ? video->fps : 0,
+              audio != NULL);
 #if BUILD_DIAG_LIVE_RECOVERY
    if (liveRecoveryWorker)
       logInfo("[yt-live-renew-diag] player-open success=%d elapsedMs=%llu selectedVideo=%d selectedAudio=%d separateAudio=%d liveEdge=%ld firstSq=%ld\n",
@@ -1792,14 +1834,21 @@ static void worker(uint64_t arg)
       char resumeId[12];
       int savedResumeAt = (!state.isLive && extractPlaybackId(requestedInput, resumeId))
                         ? getWatchedPosition(resumeId) : 0;
-      float resumeAt = state.vodRefreshResumePending ? state.vodRefreshPosition : (float)savedResumeAt;
-      float duration = getVideoDurationSeconds(state.pendingPlayer);
-      if (resumeAt > 3.0f && (duration <= 0 || resumeAt < duration - 10.0f))
-         seekVideoPlayer(state.pendingPlayer, resumeAt);
-      if (state.vodRefreshResumePending) state.vodRefreshResumePending = 0;
+      // A VOD recovery seek is deferred until the UI thread adopts the new player.
+      // This keeps recovery positioning out of the worker's pre-adoption phase.
+      if (!state.vodRefreshResumePending) {
+         float resumeAt = (float)savedResumeAt;
+         float duration = getVideoDurationSeconds(state.pendingPlayer);
+         if (resumeAt > 3.0f && (duration <= 0 || resumeAt < duration - 10.0f))
+            seekVideoPlayer(state.pendingPlayer, resumeAt);
+      }
    }
 
 done:
+   if (vodRecoveryWorker)
+      logInfo("[yt-vod-refresh] resolve-done attempt=%d playerReady=%d cancelled=%d elapsedMs=%llu\n",
+              state.vodRefreshAttempts, state.pendingPlayer != NULL, playbackCancelRequested(),
+              (unsigned long long)((sys_time_get_system_time() - vodWorkerStartUs) / 1000ull));
 #if BUILD_DIAG_LIVE_RECOVERY
    if (liveRecoveryWorker)
       logInfo("[yt-live-renew-diag] worker-done totalMs=%llu pendingPlayer=%d cancel=%d\n",
@@ -1859,7 +1908,14 @@ static void vodRefreshWorker(uint64_t delayMs)
 {
    VideoPlayer *old = state.vodRetiringPlayer;
    state.vodRetiringPlayer = NULL;
-   if (old) destroyVideoPlayer(old);
+   logInfo("[yt-vod-refresh] worker-start attempt=%d delayMs=%llu oldPlayer=%p target=%.3fs\n",
+           state.vodRefreshAttempts, (unsigned long long)delayMs, old, state.vodRefreshPosition);
+   if (old) {
+      uint64_t destroyStartUs = sys_time_get_system_time();
+      destroyVideoPlayer(old);
+      logInfo("[yt-vod-refresh] old-player-destroyed elapsedMs=%llu\n",
+              (unsigned long long)((sys_time_get_system_time() - destroyStartUs) / 1000ull));
+   }
 
    uint64_t remaining = delayMs;
    while (remaining > 0 && !playbackCancelRequested()) {
@@ -1874,7 +1930,7 @@ static void vodRefreshWorker(uint64_t delayMs)
    }
 
    // Re-resolve the VOD and build a completely new player/session. The resume point
-   // was captured before teardown and is applied by worker() after the new player opens.
+   // was captured before teardown and is applied by the UI after player adoption.
    worker(0);
 }
 
@@ -1916,17 +1972,32 @@ static void scheduleVodHttpRefresh(void)
       return;
    }
 
-   if (state.vodRefreshAttempts == 0) {
-      if (!state.player) return;
-      state.vodRefreshPosition = getVideoPositionSeconds(state.player);
-      if (state.vodRefreshPosition < 0.0f) state.vodRefreshPosition = 0.0f;
-      state.vodRefreshResumePending = 1;
-      state.pauseWhenReady = isVideoPaused(state.player);
+   // Capture the live playback clock before EVERY player retirement. A previous recovery
+   // may have succeeded and then failed again; reusing the first timestamp would rewind
+   // the next replacement to an increasingly stale position. If resolving a replacement
+   // failed before adoption, retain the last known-good target.
+   if (state.player) {
+      float currentPosition = getVideoPositionSeconds(state.player);
+      float currentDuration = getVideoDurationSeconds(state.player);
+      int currentPaused = isVideoPaused(state.player);
+      int seekPending = isVideoSeekPending(state.player);
+      if (currentPosition >= 0.0f &&
+          (currentDuration <= 0.0f || currentPosition < currentDuration))
+         state.vodRefreshPosition = currentPosition;
+      state.pauseWhenReady = currentPaused;
+      logInfo("[yt-vod-refresh] capture attempt=%d position=%.3fs duration=%.3fs paused=%d seekPending=%d firstFrame=%d\n",
+              state.vodRefreshAttempts + 1, state.vodRefreshPosition, currentDuration,
+              currentPaused, seekPending, state.firstFrameSeen);
+   } else if (state.vodRefreshAttempts == 0) {
+      return;
    }
+   state.vodRefreshResumePending = 1;
 
    unsigned delayMs = delaysMs[state.vodRefreshAttempts++];
-   logWarn("[yt-vod-refresh] recovery attempt %d/5 in %u ms at %.2fs\n",
-           state.vodRefreshAttempts, delayMs, state.vodRefreshPosition);
+   uint32_t resumeMs = (uint32_t)(state.vodRefreshPosition * 1000.0f);
+   logWarn("[yt-vod-refresh] recovery attempt %d/5 in %u ms target=%u.%03us paused=%d\n",
+           state.vodRefreshAttempts, delayMs, (unsigned)(resumeMs / 1000u),
+           (unsigned)(resumeMs % 1000u), state.pauseWhenReady);
    strCopy(state.message, sizeof state.message, LOC(STR_REFRESHING_VIDEO_PLAYBACK));
    setLabelText(&statusLabel, state.message);
    state.stage = STAGE_LOADING;
@@ -5609,6 +5680,29 @@ static void updatePlay(void)
       if (state.pendingPlayer) {
          state.player = state.pendingPlayer;
          state.pendingPlayer = NULL;
+         if (state.vodRefreshResumePending) {
+            float resumeAt = state.vodRefreshPosition;
+            float duration = getVideoDurationSeconds(state.player);
+            int attempt = state.vodRefreshAttempts;
+            logInfo("[yt-vod-refresh] adopt attempt=%d player=%p duration=%.3fs target=%.3fs paused=%d\n",
+                    attempt, state.player, duration, resumeAt, state.pauseWhenReady);
+            if (resumeAt > 3.0f && (duration <= 0.0f || resumeAt < duration - 10.0f)) {
+               seekVideoPlayer(state.player, resumeAt);
+               state.vodRefreshSeekAwaiting = 1;
+               state.vodRefreshSeekAttempt = attempt;
+               state.vodRefreshSeekTarget = resumeAt;
+               state.vodRefreshSeekStartedUs = sys_time_get_system_time();
+               state.vodRefreshSeekLastDiagUs = state.vodRefreshSeekStartedUs;
+               logInfo("[yt-vod-refresh] seek-posted attempt=%d target=%.3fs pending=%d positionNow=%.3fs\n",
+                       attempt, resumeAt, isVideoSeekPending(state.player),
+                       getVideoPositionSeconds(state.player));
+            } else {
+               state.vodRefreshSeekAwaiting = 0;
+               logWarn("[yt-vod-refresh] seek-rejected attempt=%d target=%.3fs duration=%.3fs\n",
+                       attempt, resumeAt, duration);
+            }
+            state.vodRefreshResumePending = 0;
+         }
          state.liveReopenThreadActive = 0;
          state.liveRefreshActive = 0;
          state.vodRefreshActive = 0;
@@ -5637,6 +5731,28 @@ static void updatePlay(void)
          state.liveReopenThreadActive = 0;
          logWarn("[yt-live-refresh] descriptor rebuild failed; falling back to a fresh YouTube resolve\n");
          scheduleLiveRefresh();
+      }
+   }
+
+   // isVideoSeekPending remains set through demux repositioning and decode pre-roll,
+   // until the first frame at the new position is presented. Log both completion and
+   // prolonged waits so recovery logs distinguish a posted seek from a landed seek.
+   if (state.vodRefreshSeekAwaiting && state.player) {
+      uint64_t seekNowUs = sys_time_get_system_time();
+      if (!isVideoSeekPending(state.player)) {
+         logInfo("[yt-vod-refresh] seek-complete attempt=%d target=%.3fs landedPosition=%.3fs elapsedMs=%llu\n",
+                 state.vodRefreshSeekAttempt, state.vodRefreshSeekTarget,
+                 getVideoPositionSeconds(state.player),
+                 (unsigned long long)((seekNowUs - state.vodRefreshSeekStartedUs) / 1000ull));
+         state.vodRefreshSeekAwaiting = 0;
+      } else if (seekNowUs - state.vodRefreshSeekLastDiagUs >= 5000000ull) {
+         state.vodRefreshSeekLastDiagUs = seekNowUs;
+         logWarn("[yt-vod-refresh] seek-wait attempt=%d target=%.3fs current=%.3fs elapsedMs=%llu failed=%d sourceError=%d http=%d\n",
+                 state.vodRefreshSeekAttempt, state.vodRefreshSeekTarget,
+                 getVideoPositionSeconds(state.player),
+                 (unsigned long long)((seekNowUs - state.vodRefreshSeekStartedUs) / 1000ull),
+                 isVideoPlayerFailed(state.player), getVideoPlayerSourceError(state.player),
+                 getVideoPlayerHttpError(state.player));
       }
    }
 
@@ -5701,10 +5817,11 @@ static void updatePlay(void)
    if (state.stage == STAGE_PLAYING && !state.isLive && state.player &&
        isVideoPlayerFailed(state.player) && getVideoPlayerSourceError(state.player) != 0) {
       int error = getVideoPlayerSourceError(state.player);
-      if (error >= 400)
-         logWarn("[yt-vod-refresh] VOD HTTP %d; renewing playback session\n", error);
-      else
-         logWarn("[yt-vod-refresh] VOD transport failed; renewing playback session\n");
+      logWarn("[yt-vod-refresh] trigger sourceError=%d http=%d position=%.3fs duration=%.3fs paused=%d seekPending=%d attempts=%d\n",
+              error, getVideoPlayerHttpError(state.player),
+              getVideoPositionSeconds(state.player), getVideoDurationSeconds(state.player),
+              isVideoPaused(state.player), isVideoSeekPending(state.player),
+              state.vodRefreshAttempts);
       scheduleVodHttpRefresh();
    }
 
@@ -6277,6 +6394,8 @@ static void updateStatLabels(void)
    int rate = 0, channels = 0;
    const char *audioName = NULL;
    getAudioTrackInfo(state.player, &rate, &channels);
+   if (rate <= 0) rate = state.downloadedAudioRate;
+   if (channels <= 0) channels = state.downloadedAudioChannels;
    float pos = getVideoPositionSeconds(state.player), duration = getVideoDurationSeconds(state.player);
 
    if (state.audioPick >= 0 && state.audioPick < state.audioCount)
@@ -6293,6 +6412,8 @@ static void updateStatLabels(void)
       else
          snprintf(line, sizeof line, LOC(STR_AUDIO_STATS_FORMAT),
                   state.audItag, rate, channels);
+   } else if (rate > 0 || channels > 0) {
+      snprintf(line, sizeof line, LOC(STR_AUDIO_STATS_NO_ITAG_FORMAT), rate, channels);
    } else {
       strCopy(line, sizeof line, LOC(STR_AUDIO_NONE_STATS));
    }

@@ -404,8 +404,9 @@ static GlyphRef lookupGlyph(const Font *f, uint32_t code)
       int g = stbtt_FindGlyphIndex(&fc->info, (int)code);
       if (g) { r.face = fc; r.glyph = g; return r; }
    }
-   // in no face: the first face's .notdef box
-   if (d->nFaces > 0 && faceReady(d->faces[0])) { r.face = d->faces[0]; r.glyph = 0; }
+   // Do not draw the first face's .notdef box for unsupported characters. YouTube
+   // metadata can contain emoji or scripts absent from the PS3 font set; rendering
+   // .notdef turns each one into a visible square. Treat missing glyphs as empty.
    return r;
 }
 
@@ -428,7 +429,7 @@ static float rawAdvance(const Font *f, uint32_t code, float px)
 {
    if (isInvisible(code)) return 0.0f;
    GlyphRef r = lookupGlyph(f, code);
-   if (!r.face) return px;
+   if (!r.face) return 0.0f;
    int adv = 0, lsb = 0;
    stbtt_GetGlyphHMetrics(&r.face->info, r.glyph, &adv, &lsb);
    return (float)adv * faceScale(r.face, px);
@@ -611,7 +612,7 @@ static int rasterGlyph(Font *f, uint32_t code, float px, int italic, float penX,
    if (isInvisible(code)) return 0;
 
    GlyphRef r = lookupGlyph(f, code);
-   if (!r.face) return -1;
+   if (!r.face) return 0;   // unsupported code point: blank, zero-width glyph
 
    float s = faceScale(r.face, px);
    int adv = 0, lsb = 0;

@@ -52,6 +52,7 @@ struct HttpStream {
    int              inUse;
    volatile int     readerCancelled;
    char             url[HTTP_URL_MAX];
+   unsigned int     urlHash;       // fingerprint only; never log signed URL query parameters
    HttpRequestGroup *requestGroup;
    uint8_t         *ring;
    uint64_t         position;      // reader's logical read position (guarded by stateLock)
@@ -67,6 +68,8 @@ struct HttpStream {
    volatile int     httpError;     // last non-retryable HTTP response status (400+)
    int              emptyWindows;  // consecutive connections that ended without delivering anything
    unsigned int     rangeWindowCount; // query-range requests opened for this stream
+   unsigned int     rangeOpenFailures; // used to rate-limit repeated diagnostic lines
+   int              rangeSuccessLogged; // one successful response baseline per stream
    int              needReconnect; // reader -> prefetch: position moved off the window, reopen there
    int              errorRetries;  // consecutive failed transport operations; reset only after a complete range window
    int              readerRecoveryAttempts; // persistent starvation recovery budget for this stream
@@ -108,6 +111,15 @@ static void appendNumber(char *out, int cap, int *length, uint64_t value)
    for (int i = 0; i < digitCount && *length < cap - 1; i++) out[(*length)++] = digits[digitCount - 1 - i];
 }
 
+// stable diagnostic fingerprint for comparing refreshed signed URLs without exposing tokens.
+static unsigned int httpUrlFingerprint(const char *url)
+{
+   unsigned int hash = 2166136261u;
+   if (!url) return 0;
+   while (*url) { hash ^= (unsigned char)*url++; hash *= 16777619u; }
+   return hash;
+}
+
 // writes "bytes=<offset>-" into out.
 static void formatRange(char *out, int cap, uint64_t offset)
 {
@@ -142,6 +154,7 @@ static uint64_t getQueryNumber(const char *url, const char *parameter)
    return value;
 }
 
+
 // youtube's media hosts stopped serving the Range header on 2026-08-19: a ranged GET comes back as a 302
 // whose target then 403s, so nothing plays. their own clients ask for the window as a "&range=start-end"
 // query parameter instead and that still works, one bounded window per request, with the resource size
@@ -173,23 +186,33 @@ static void *openConnection(HttpStream *stream, uint64_t offset, uint64_t *total
       }
       connEnd = windowEnd + 1;
       stream->rangeWindowCount++;
-      logInfo("[http-range] s%d request=%u offset=%llu end=%llu window=%llu rate=%llu\n",
-              stream->slot, stream->rangeWindowCount, (unsigned long long)offset,
-              (unsigned long long)windowEnd, (unsigned long long)window,
-              (unsigned long long)stream->bytesPerSecond);
    } else {
       strCopy(request, sizeof request, stream->url);
       formatRange(range, sizeof range, offset);
       headerCount = 2;
    }
 
-   // send it. a 403 on a query-range host means "you are too far ahead of playback", not a dead url.
+   // Keep diagnostics compact: one successful baseline per stream, then rate-limited failures.
+   // Never log the signed URL or its query parameters.
+   uint64_t openStartedUs = sys_time_get_system_time();
    int status = 0;
    void *conn = transport->open("GET", request, headers, headerCount, NULL, 0, &status, totalSize);
+   uint64_t openElapsedMs = (sys_time_get_system_time() - openStartedUs) / 1000ull;
    if (status >= 400) stream->httpError = status;
    else if (status == 200 || status == 206) stream->httpError = 0;
    int refused = status == 403 && stream->rangeInQuery;
    stream->refused = refused;
+
+   // Read a few response headers before the non-2xx connection is closed below.
+   // The system cellHttp transport may not expose response headers; BearSSL does.
+   if (stream->rangeInQuery && transport->getResponseHeader && conn && status >= 400) {
+      char contentType[48] = "-", contentRange[72] = "-", contentLength[24] = "-";
+      if (transport->getResponseHeader(conn, "content-type", contentType, sizeof contentType) != 0) strCopy(contentType, sizeof contentType, "-");
+      if (transport->getResponseHeader(conn, "content-range", contentRange, sizeof contentRange) != 0) strCopy(contentRange, sizeof contentRange, "-");
+      if (transport->getResponseHeader(conn, "content-length", contentLength, sizeof contentLength) != 0) strCopy(contentLength, sizeof contentLength, "-");
+      logWarn("[http-range-diag] s%d response status=%d type=%s len=%s cr=%s\n",
+              stream->slot, status, contentType, contentLength, contentRange);
+   }
 
    if (conn && status != 200 && status != 206) {
       if (!refused) {
@@ -204,15 +227,28 @@ static void *openConnection(HttpStream *stream, uint64_t offset, uint64_t *total
       conn = NULL;
    }
    if (!conn) {
-      if (stream->rangeInQuery)
-         logWarn("[http-range] s%d request=%u open failed offset=%llu refused=%d\n",
-                 stream->slot, stream->rangeWindowCount, (unsigned long long)offset, stream->refused);
+      if (stream->rangeInQuery) {
+         unsigned int failure = ++stream->rangeOpenFailures;
+         if (failure <= 3 || (failure % 8) == 0) {
+            logWarn("[http-range-diag] s%d fail=%u status=%d mode=query offset=%llu end=%llu url=%08x openMs=%llu refused=%d size=%llu\n",
+                    stream->slot, failure, status, (unsigned long long)offset,
+                    (unsigned long long)(connEnd != (uint64_t)-1 && connEnd ? connEnd - 1 : 0),
+                    stream->urlHash, (unsigned long long)openElapsedMs, refused,
+                    (unsigned long long)stream->size);
+         }
+      }
       return NULL;
    }
 
-   if (stream->rangeInQuery)
-      logInfo("[http-range] s%d request=%u connection opened conn=%p status=%d\n",
-              stream->slot, stream->rangeWindowCount, conn, status);
+   if (stream->rangeInQuery && !stream->rangeSuccessLogged) {
+      stream->rangeSuccessLogged = 1;
+      logInfo("[http-range-diag] s%d first-ok status=%d mode=query offset=%llu end=%llu size=%llu url=%08x openMs=%llu\n",
+              stream->slot, status, (unsigned long long)offset,
+              (unsigned long long)(connEnd != (uint64_t)-1 && connEnd ? connEnd - 1 : 0),
+              (unsigned long long)(totalSize ? *totalSize : 0), stream->urlHash,
+              (unsigned long long)openElapsedMs);
+   }
+
    stream->connEnd = connEnd;
    return conn;
 }
@@ -422,6 +458,9 @@ HttpStream *openHttpStream(const char *url)
    stream->ring = ring;
    stream->requestGroup = getHttpRequestGroup();
    strCopy(stream->url, sizeof stream->url, url);
+   stream->urlHash = httpUrlFingerprint(stream->url);
+   logInfo("[http] s%d stream-open urlHash=%08x urlLength=%u queryRange=%d\n",
+           stream->slot, stream->urlHash, (unsigned)strlen(stream->url), usesQueryRange(stream->url));
    createLock(&stream->stateLock);
    stream->lockReady = 1;
 

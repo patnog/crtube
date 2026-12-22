@@ -1084,6 +1084,74 @@ static int retryUnplayableWithOtherClients(const char *videoId, char *resp,
    return 0;
 }
 
+// Try the signed-in TV client before the anonymous player clients. The same OAuth
+// access token already used by account browsing is sent only to youtube.com. Return
+// 1 when the authenticated response contains usable formats, 0 when it should fall
+// back to anonymous playback, and never log the token itself.
+static int fetchAuthenticatedTvPlayer(const char *videoId, char *resp, int *respLen,
+                                      StreamInfo *out)
+{
+   if (!isSignedIn()) return 0;
+
+   char accessToken[OAUTH_ACCESS_TOKEN_MAX];
+   if (getAccessToken(accessToken, sizeof accessToken, 0) != 0) {
+      logWarn("[yt-auth] signed in but no access token; using anonymous player\n");
+      return 0;
+   }
+
+   char body[1024];
+   int bodyLen = snprintf(body, sizeof body,
+      "{\"context\":{\"client\":{\"clientName\":\"TVHTML5\",\"clientVersion\":\"%s\",\"hl\":\"en\",\"gl\":\"%s\"}},\"videoId\":\"%s\",\"contentCheckOk\":true,\"racyCheckOk\":true}",
+      TV_CLIENT_VERSION, getContentRegionCode(), videoId);
+   if (bodyLen < 0 || bodyLen >= (int)sizeof body) return 0;
+
+   char authorization[OAUTH_ACCESS_TOKEN_MAX + 8];
+   snprintf(authorization, sizeof authorization, "Bearer %s", accessToken);
+   HttpHeader headers[] = {
+      { "Content-Type", "application/json" },
+      { "User-Agent", TV_USER_AGENT },
+      { "X-YouTube-Client-Name", TV_CLIENT_NAME_ID },
+      { "X-YouTube-Client-Version", TV_CLIENT_VERSION },
+      { "Authorization", authorization },
+      { "Origin", "https://www.youtube.com" },
+      { "Accept-Encoding", "identity" },
+   };
+
+   int status = 0;
+   int rc = fetchHttp("POST", PLAYER_URL, headers,
+                      sizeof headers / sizeof headers[0], body, bodyLen,
+                      resp, RESP_CAP, respLen, &status);
+   if (rc == 0 && status == 401 && getAccessToken(accessToken, sizeof accessToken, 1) == 0) {
+      snprintf(authorization, sizeof authorization, "Bearer %s", accessToken);
+      rc = fetchHttp("POST", PLAYER_URL, headers,
+                     sizeof headers / sizeof headers[0], body, bodyLen,
+                     resp, RESP_CAP, respLen, &status);
+   }
+
+   if (rc != 0 || status != 200) {
+      logWarn("[yt-auth] TV player request failed rc=%d status=%d; using anonymous player\n",
+              rc, status);
+      return 0;
+   }
+
+   out->formatCount = 0;
+   parseFormats(resp, resp + *respLen, out);
+   if (out->formatCount == 0) {
+      char playStatus[48] = "";
+      const char *playEnd = NULL;
+      const char *play = jsonObjectForKey(resp, resp + *respLen,
+                                          "playabilityStatus", &playEnd);
+      if (play) jsonString(play, playEnd, "status", playStatus, sizeof playStatus);
+      logInfo("[yt-auth] TV player returned no formats playability=%s respLen=%d; using anonymous player\n",
+              playStatus[0] ? playStatus : "(missing)", *respLen);
+      return 0;
+   }
+
+   logInfo("[yt-auth] authenticated TV player accepted video=%s formats=%d respLen=%d\n",
+           videoId, out->formatCount, *respLen);
+   return 1;
+}
+
 static int fetchPlayer(const char *bodyFmt, const char *userAgent, const char *clientName,
                        const char *clientVersion, const char *videoId, char *resp, int *respLen)
 {
@@ -1496,18 +1564,26 @@ static int extract(const char *input, StreamInfo *out, const char *subtitleLangu
    if (!resp) return -1;
 
    int respLen = 0;
-   logInfo("[yt] resolve begin videoId=%s clientName=VISIONOS clientNameHeader=101 clientVersion=%s visitorData=%s\n",
-           videoId, PLAYER_VERSION, visitorData[0] ? "present" : "absent");
-   int rc = fetchPlayer(PLAYER_BODY_FMT, PLAYER_UA, "101", PLAYER_VERSION, videoId, resp, &respLen);
-   if (rc != 0) {
-      logError("[yt] resolve request failed videoId=%s clientName=VISIONOS clientVersion=%s rc=%d\n",
-               videoId, PLAYER_VERSION, rc);
-      free(resp);
-      return rc;
+   int authenticatedPlayer = fetchAuthenticatedTvPlayer(videoId, resp, &respLen, out);
+   int rc = 0;
+   if (!authenticatedPlayer) {
+      out->formatCount = 0;
+      logInfo("[yt] resolve begin videoId=%s clientName=VISIONOS clientNameHeader=101 clientVersion=%s visitorData=%s\n",
+              videoId, PLAYER_VERSION, visitorData[0] ? "present" : "absent");
+      rc = fetchPlayer(PLAYER_BODY_FMT, PLAYER_UA, "101", PLAYER_VERSION, videoId, resp, &respLen);
+      if (rc != 0) {
+         logError("[yt] resolve request failed videoId=%s clientName=VISIONOS clientVersion=%s rc=%d\n",
+                  videoId, PLAYER_VERSION, rc);
+         free(resp);
+         return rc;
+      }
+   } else {
+      logInfo("[yt] resolve begin videoId=%s clientName=TVHTML5 clientNameHeader=%s authenticated=1\n",
+              videoId, TV_CLIENT_NAME_ID);
    }
    const char *end = resp + respLen;
-   logInfo("[yt] resolve response videoId=%s clientName=VISIONOS clientVersion=%s respLen=%d\n",
-           videoId, PLAYER_VERSION, respLen);
+   logInfo("[yt] resolve response videoId=%s client=%s respLen=%d\n",
+           videoId, authenticatedPlayer ? "TVHTML5-authenticated" : "VISIONOS-anonymous", respLen);
 
    // metadata, copied into out so it survives a live re-fetch overwriting resp below
    const char *details = findInRange(resp, end, "\"videoDetails\"");
@@ -1559,6 +1635,9 @@ static int extract(const char *input, StreamInfo *out, const char *subtitleLangu
       postLive = !liveNow && strstr(resp, "\"isPostLiveDvr\":true") != NULL;
    }
 
+   // The authenticated probe parsed formats once to decide whether to keep its
+   // response. Reset before the normal parse so formats are not duplicated.
+   out->formatCount = 0;
    parseFormats(resp, end, out);
    out->isLive = liveNow;
    out->isPostLive = postLive;
@@ -1758,6 +1837,45 @@ static void readField(const char *block, const char *end, const char *container,
    else if (cap) out[0] = 0;
 }
 
+// YouTube can use Hangul Filler as invisible padding in titles/bylines. Some channels
+// append a decorative character after that padding; strip it with the filler so it
+// cannot become a visible stray glyph on platforms with different font coverage.
+static void cleanYouTubeDisplayText(char *text)
+{
+   static const unsigned char hangulFiller[] = { 0xE3, 0x85, 0xA4 }; // U+3164
+   static const unsigned char paddingMark[]  = { 0xE1, 0x9D, 0xB0 }; // U+1770
+   int hasFiller = 0;
+   char *p = text;
+
+   if (!text || !text[0]) return;
+   while (*p) {
+      if ((unsigned char)p[0] == hangulFiller[0] && p[1] &&
+          (unsigned char)p[1] == hangulFiller[1] && p[2] &&
+          (unsigned char)p[2] == hangulFiller[2]) {
+         hasFiller = 1;
+         break;
+      }
+      p++;
+   }
+
+   char *read = text;
+   char *write = text;
+   while (*read) {
+      if ((unsigned char)read[0] == hangulFiller[0] && read[1] &&
+          (unsigned char)read[1] == hangulFiller[1] && read[2] &&
+          (unsigned char)read[2] == hangulFiller[2]) {
+         read += sizeof hangulFiller;
+      } else if (hasFiller && (unsigned char)read[0] == paddingMark[0] && read[1] &&
+                 (unsigned char)read[1] == paddingMark[1] && read[2] &&
+                 (unsigned char)read[2] == paddingMark[2]) {
+         read += sizeof paddingMark;
+      } else {
+         *write++ = *read++;
+      }
+   }
+   *write = 0;
+}
+
 // the next feed item at or after `from`. Supports video, playlist, Shorts and lockup renderers.
 // Returns the nearest item (NULL if none).
 static const char *nextItemBlock(const char *from)
@@ -1894,6 +2012,8 @@ static int parsePlaylistRenderer(const char *block, const char *end, SearchResul
    readObjectTextField(open, close, "shortBylineText", item->author, sizeof item->author);
    readPlaylistCount(open, close, item->duration, sizeof item->duration);
    readPlaylistThumbnailVideoId(open, close, item->thumbnailVideoId, sizeof item->thumbnailVideoId);
+   cleanYouTubeDisplayText(item->title);
+   cleanYouTubeDisplayText(item->author);
    item->isPlaylist = 1;
    return 1;
 }
@@ -1909,6 +2029,8 @@ static int parseLockupPlaylistItem(const char *block, const char *end, SearchRes
    readField(block, end, "\"metadataParts\"", "content", item->author, sizeof item->author);
    readObjectTextField(block, end, "thumbnailBadgeViewModel", item->duration, sizeof item->duration);
    readPlaylistThumbnailVideoId(block, end, item->thumbnailVideoId, sizeof item->thumbnailVideoId);
+   cleanYouTubeDisplayText(item->title);
+   cleanYouTubeDisplayText(item->author);
    item->isPlaylist = 1;
    return 1;
 }
@@ -1937,6 +2059,8 @@ static int parseShortsLockupItem(const char *block, const char *end, SearchResul
       if (secondary) jsonString(secondary, secondaryEnd, "content", item->views, sizeof item->views);
    }
    if (!item->title[0]) jsonString(block, end, "accessibilityText", item->title, sizeof item->title);
+   cleanYouTubeDisplayText(item->title);
+   cleanYouTubeDisplayText(item->author);
    return item->title[0] != 0;
 }
 
@@ -1985,6 +2109,8 @@ static int parseRendererItem(const char *block, const char *end, SearchResult *i
       readField(block, end, "\"shortBylineText\"", "text", item->author, sizeof item->author);
    readField(block, end, "\"viewCountText\"",     "simpleText", item->views,     sizeof item->views);
    readField(block, end, "\"publishedTimeText\"", "simpleText", item->published, sizeof item->published);
+   cleanYouTubeDisplayText(item->title);
+   cleanYouTubeDisplayText(item->author);
    const char *livePos = findInRange(block, end, "\"style\":\"LIVE\"");   // thumbnailOverlayTimeStatusRenderer
    item->isLive = livePos != NULL;
    return item->title[0] != 0;
@@ -2007,6 +2133,8 @@ static int parseLockupItem(const char *block, const char *end, SearchResult *ite
    readField(block, end, "\"thumbnailBadgeViewModel\"", "text",    item->duration, sizeof item->duration);
    readContentEndingWith(block, end, " views", item->views, sizeof item->views);
    readContentEndingWith(block, end, " ago",   item->published, sizeof item->published);
+   cleanYouTubeDisplayText(item->title);
+   cleanYouTubeDisplayText(item->author);
    const char *livePos = findInRange(block, end, "\"style\":\"LIVE\"");
    item->isLive = (livePos != NULL) || strcmp(item->duration, "LIVE") == 0;
    if (item->isLive) item->duration[0] = 0;
@@ -2345,9 +2473,9 @@ static int getChannelCategory(const char *channelId, int category, const char *c
 }
 
 // ---- signed-in account feeds ----
-// YouTube only accepts an OAuth bearer token from the TV client (WEB answers 400 with one), and the TV
-// client answers in its own tile layout, read by youtube-tv.c. Playback stays on the anonymous player
-// client above: the account is only for browsing.
+// YouTube only accepts an OAuth bearer token from the TV client (WEB answers 400 with one). The TV
+// client answers in its own tile layout for browse requests (read by youtube-tv.c); playback now also
+// tries the authenticated TV player first, then retains the anonymous client fallback.
 static int postTvBrowse(const char *body, int bodyLen, const char *accessToken, char *resp, int *respLen, int *status)
 {
    char authorization[OAUTH_ACCESS_TOKEN_MAX + 8];
@@ -2513,8 +2641,11 @@ static void parseWebPlaylistVideos(const char *resp, int respLen, SearchResults 
             readField(open, blockEnd, "\"shortBylineText\"", "text",
                       parsed.author, sizeof parsed.author);
          }
-         if (!isDuplicate(out, parsed.videoId))
+         cleanYouTubeDisplayText(parsed.title);
+         cleanYouTubeDisplayText(parsed.author);
+         if (!isDuplicate(out, parsed.videoId)) {
             out->items[out->count++] = parsed;
+         }
       }
       scan = blockEnd;
    }

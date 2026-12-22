@@ -636,6 +636,63 @@ int loadDownloadedMetadata(const char *videoPath, char *title, int titleCap,
    return 0;
 }
 
+static void saveDownloadPlaybackInfo(const char *videoPath, const StreamFormat *video,
+                                     const StreamFormat *audio, const char *audioLanguage,
+                                     int audioRate, int audioChannels)
+{
+   char path[MAX_PATH_LEN], data[320];
+   buildSidecarPath(path, sizeof path, videoPath, ".avmeta");
+   const char *audioName = audio && audio->audioTrackName[0] ? audio->audioTrackName :
+                           (video && video->audioTrackName[0] ? video->audioTrackName : "");
+   int length = snprintf(data, sizeof data, "%d\n%d\n%d\n%d\n%d\n%s\n%s\n%d\n%d\n",
+                         video ? video->itag : 0, video ? video->width : 0,
+                         video ? video->height : 0, video ? video->fps : 0,
+                         audio ? audio->itag : (video && video->hasAudio ? video->itag : 0),
+                         audioLanguage ? audioLanguage : "", audioName,
+                         audioRate, audioChannels);
+   if (length > 0 && (size_t)length < sizeof data &&
+       writeFile(path, data, (uint64_t)length) != 0)
+      logWarn("[dl] playback metadata write failed for %s\n", videoPath);
+}
+
+int loadDownloadedPlaybackInfo(const char *videoPath, DownloadPlaybackInfo *info)
+{
+   if (!videoPath || !info) return -1;
+   memset(info, 0, sizeof *info);
+   char path[MAX_PATH_LEN], data[256];
+   buildSidecarPath(path, sizeof path, videoPath, ".avmeta");
+   int length = readFile(path, data, sizeof data - 1);
+   if (length <= 0) return -1;
+   data[length] = 0;
+   char *line = data;
+   char *next;
+   int *values[] = { &info->videoItag, &info->width, &info->height, &info->fps, &info->audioItag };
+   for (int i = 0; i < 5; i++) {
+      next = strchr(line, '\n');
+      if (!next) return -1;
+      *next++ = 0;
+      *values[i] = atoi(line);
+      line = next;
+   }
+   next = strchr(line, '\n');
+   if (!next) return -1;
+   *next++ = 0;
+   strCopy(info->audioLanguage, sizeof info->audioLanguage, line);
+   line = next;
+   next = strchr(line, '\n');
+   if (next) *next = 0;
+   strCopy(info->audioName, sizeof info->audioName, line);
+   line = next ? next + 1 : line + strlen(line);
+   next = strchr(line, '\n');
+   if (next) *next = 0;
+   if (line[0]) info->audioRate = atoi(line);
+   line = next ? next + 1 : line + strlen(line);
+   next = strchr(line, '\n');
+   if (next) *next = 0;
+   if (line[0]) info->audioChannels = atoi(line);
+   return 0;
+}
+
 static uint32_t downloadReadBe32(const uint8_t *p)
 {
    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -915,6 +972,8 @@ int deleteDownloadedVideo(const char *videoId)
    if (deleteFile(path) != 0) return -1;
    snprintf(path, sizeof path, "%s/%s.meta", DOWNLOAD_LIBRARY_DIR, videoId);
    deleteFile(path);
+   snprintf(path, sizeof path, "%s/%s.avmeta", DOWNLOAD_LIBRARY_DIR, videoId);
+   deleteFile(path);
    snprintf(path, sizeof path, "%s/%s.jpg", DOWNLOAD_LIBRARY_DIR, videoId);
    deleteFile(path);
    snprintf(path, sizeof path, "%s/%s.chapters", DOWNLOAD_LIBRARY_DIR, videoId);
@@ -930,7 +989,8 @@ int deleteDownloadedVideo(const char *videoId)
 // remux the video (and optional audio) url into one .mp4 at outPath. reads elementary access units from
 // the demuxers and writes MP4 samples, checking cancelAll each unit. 0 on a complete file, -1 otherwise
 // (the partial file is removed by the caller).
-static int remux(const char *videoUrl, const char *audioUrl, const char *outPath)
+static int remux(const char *videoUrl, const char *audioUrl, const char *outPath,
+                 int *audioRateOut, int *audioChannelsOut)
 {
    VideoDemuxer *video = (VideoDemuxer *)malloc(sizeof *video);
    VideoDemuxer *audio = audioUrl ? (VideoDemuxer *)malloc(sizeof *audio) : NULL;
@@ -938,12 +998,17 @@ static int remux(const char *videoUrl, const char *audioUrl, const char *outPath
 
    int result = -1;
    int videoOpen = 0, separateAudioOpen = 0, muxedAudio = 0;
+   if (audioRateOut) *audioRateOut = 0;
+   if (audioChannelsOut) *audioChannelsOut = 0;
    Mp4Muxer mux;
 
    if (openVideoDemuxer(video, videoUrl) != 0) { logError("[dl] video demux open failed\n"); goto cleanup; }
    videoOpen = 1;
    if (audio && openAudioDemuxer(audio, audioUrl) == 0) separateAudioOpen = 1;
    else if (video->hasAudio && video->audioRate > 0 && video->audioChannels > 0) muxedAudio = 1;
+
+   if (audioRateOut) *audioRateOut = separateAudioOpen ? audio->audioRate : (muxedAudio ? video->audioRate : 0);
+   if (audioChannelsOut) *audioChannelsOut = separateAudioOpen ? audio->audioChannels : (muxedAudio ? video->audioChannels : 0);
 
    const uint8_t *audioConfig = separateAudioOpen ? audio->audioConfig
                                : (muxedAudio ? video->audioConfig : NULL);
@@ -1313,7 +1378,9 @@ static void runOneDownload(const QueueItem *item)
            actualAudioLanguage[0] ? actualAudioLanguage : "unknown");
 
    if (downloadCancellationRequested()) goto cancelled;
-   if (remux(video->url, audio ? audio->url : NULL, partPath) != 0) {
+   int downloadedAudioRate = 0, downloadedAudioChannels = 0;
+   if (remux(video->url, audio ? audio->url : NULL, partPath,
+             &downloadedAudioRate, &downloadedAudioChannels) != 0) {
       if (downloadCancellationRequested()) goto cancelled;
       logError("[dl] %s remux failed\n", item->videoId);
       deleteFile(partPath);
@@ -1350,6 +1417,8 @@ static void runOneDownload(const QueueItem *item)
       getVideoChannelId(item->videoId, resolvedChannelId, sizeof resolvedChannelId);
    saveDownloadMetadata(finalPath, info, item->title, metadataPublished, metadataViews,
                         metadataLikes, resolvedChannelId);
+   saveDownloadPlaybackInfo(finalPath, video, audio, actualAudioLanguage,
+                            downloadedAudioRate, downloadedAudioChannels);
    if (downloadCancellationRequested()) goto cancelled;
    ChapterList downloadedChapters;
    if (fetchChapters(item->videoId, &downloadedChapters) > 0)
@@ -1965,8 +2034,8 @@ static int migrateStagedDownloads(void)
          deleteFile(temporary);
          if (copyFile(source, temporary, buffer, 64 * 1024) == 0 &&
              renamePath(temporary, destination) == 0) {
-            const char *extensions[] = { ".meta", ".jpg" };
-            for (int i = 0; i < 2; i++) {
+            const char *extensions[] = { ".meta", ".jpg", ".avmeta" };
+            for (int i = 0; i < 3; i++) {
                snprintf(source, sizeof source, "%s/%s%s", staging, name, extensions[i]);
                snprintf(destination, sizeof destination, "%s/%s%s", DOWNLOAD_LIBRARY_DIR, name, extensions[i]);
                if (fileExists(source) && !fileExists(destination))

@@ -67,6 +67,14 @@ int loadDownloadedChapters(const char *videoPath, ChapterList *chapters);
 int getDownloadedVideoPath(const char *videoId, char *path, int cap);
 int loadDownloadedChannelId(const char *videoPath, char *channelId, int channelIdCap);
 int saveDownloadedChannelId(const char *videoPath, const char *channelId);
+typedef struct {
+   int videoItag, width, height, fps, audioItag;
+   int audioRate, audioChannels;
+   char audioLanguage[16];
+   char audioName[64];
+} DownloadPlaybackInfo;
+int loadDownloadedPlaybackInfo(const char *videoPath, DownloadPlaybackInfo *info);
+
 int loadDownloadedMetadata(const char *videoPath, char *title, int titleCap,
                            char *author, int authorCap, char *description, int descriptionCap,
                            char *publishedDate, int publishedCap,
